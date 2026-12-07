@@ -128,3 +128,37 @@ class BatchResult(BaseModel):
     conflicts: list[str]
     remaining_legacy: int
     running: bool
+
+
+class DailyLedgerEntry(BaseModel):
+    """One UTC day's totals; rolled-up and surviving detail are merged."""
+
+    model_config = ALIAS
+
+    day: str
+    batches: int = Field(description="当日批次总数（已归并+未归并，各算一次）")
+    candidates: int = Field(description="候选数合计")
+    migrated: int = Field(description="迁成数合计")
+    conflicts: int = Field(description="冲突数合计")
+    rolled_up_batches: int = Field(description="已并入日合计的批次数")
+    detail_batches: int = Field(description="仍保留为明细的批次数")
+
+
+class RollupResult(BaseModel):
+    model_config = ALIAS
+
+    rolled_up: int
+    days: list[str]
+    remaining: int = Field(description="仍待归并的旧明细条数")
+    cutoff_id: Optional[int] = None
+
+
+class RollupState(BaseModel):
+    model_config = ALIAS
+
+    last_run_at: Optional[str] = None
+    last_day: Optional[str] = None
+    rows_rolled_up: int
+    pending_candidates: int = Field(
+        description="保留窗口之外、等待归并的明细条数"
+    )

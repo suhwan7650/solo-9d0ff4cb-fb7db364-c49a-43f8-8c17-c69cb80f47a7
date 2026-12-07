@@ -11,6 +11,10 @@ from typing import Any, Optional
 
 from app import db, normalizer
 
+# The latest N migration_runs rows always stay queryable as per-batch detail;
+# only older rows become eligible for the UTC-day rollup.
+DETAIL_RETENTION = 20
+
 
 class NotFoundError(Exception):
     pass
@@ -67,6 +71,173 @@ def get_migration_state(conn) -> dict[str, Any]:
 def list_runs(conn, limit: int = 20) -> list[dict[str, Any]]:
     rows = conn.execute(
         "SELECT * FROM migration_runs ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# --------------------------------------------------------------------------- #
+# Daily ledger rollup (migration_runs detail -> per-UTC-day totals)
+# --------------------------------------------------------------------------- #
+
+def _rollup_cutoff_id(conn) -> Optional[int]:
+    """Smallest id still protected as one of the latest DETAIL_RETENTION rows.
+
+    Rows with ``id < cutoff`` are eligible for rollup; ``None`` means fewer
+    than DETAIL_RETENTION detail rows exist, so nothing is eligible yet.
+    Recomputed in every transaction, so newly inserted batches push the
+    boundary forward on their own.
+    """
+    row = conn.execute(
+        "SELECT MIN(id) AS cutoff FROM ("
+        "SELECT id FROM migration_runs ORDER BY id DESC LIMIT ?"
+        ")",
+        (DETAIL_RETENTION,),
+    ).fetchone()
+    return row["cutoff"] if row and row["cutoff"] is not None else None
+
+
+def count_rollup_candidates(conn) -> int:
+    cutoff = _rollup_cutoff_id(conn)
+    if cutoff is None:
+        return 0
+    return conn.execute(
+        "SELECT COUNT(*) AS c FROM migration_runs WHERE id < ?", (cutoff,)
+    ).fetchone()["c"]
+
+
+def get_rollup_state(conn) -> dict[str, Any]:
+    return dict(conn.execute(
+        "SELECT * FROM rollup_state WHERE id = 1"
+    ).fetchone())
+
+
+def rollup_old_runs(conn, batch_size: int = 100) -> dict[str, Any]:
+    """Fold up to ``batch_size`` old migration-run details into daily totals.
+
+    The detail retention window (latest ``DETAIL_RETENTION`` rows) is never
+    touched.  Daily upserts and the matching detail deletes commit together in
+    the caller's IMMEDIATE transaction, so each batch's totals and the row
+    cleanup take effect atomically — a crash either keeps both or neither.
+    """
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
+
+    cutoff = _rollup_cutoff_id(conn)
+    if cutoff is None:
+        return {"rolled_up": 0, "days": [], "remaining": 0, "cutoff_id": None}
+
+    rows = conn.execute(
+        "SELECT id, candidates, migrated, conflicts, finished_at "
+        "FROM migration_runs WHERE id < ? ORDER BY id LIMIT ?",
+        (cutoff, batch_size),
+    ).fetchall()
+    if not rows:
+        return {"rolled_up": 0, "days": [], "remaining": 0, "cutoff_id": cutoff}
+
+    now = db.utc_now()
+    totals: dict[str, dict[str, int]] = {}
+    ids: list[int] = []
+    for row in rows:
+        day = str(row["finished_at"])[:10]  # UTC YYYY-MM-DD prefix
+        bucket = totals.setdefault(
+            day, {"batches": 0, "candidates": 0, "migrated": 0, "conflicts": 0}
+        )
+        bucket["batches"] += 1
+        bucket["candidates"] += row["candidates"]
+        bucket["migrated"] += row["migrated"]
+        bucket["conflicts"] += row["conflicts"]
+        ids.append(row["id"])
+
+    for day, bucket in sorted(totals.items()):
+        conn.execute(
+            "INSERT INTO migration_daily_rollups "
+            "(day, batches, candidates, migrated, conflicts, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(day) DO UPDATE SET "
+            "batches = batches + excluded.batches, "
+            "candidates = candidates + excluded.candidates, "
+            "migrated = migrated + excluded.migrated, "
+            "conflicts = conflicts + excluded.conflicts, "
+            "updated_at = excluded.updated_at",
+            (day, bucket["batches"], bucket["candidates"], bucket["migrated"],
+             bucket["conflicts"], now),
+        )
+
+    placeholders = ",".join("?" for _ in ids)
+    conn.execute(
+        f"DELETE FROM migration_runs WHERE id IN ({placeholders})", ids
+    )
+
+    remaining = count_rollup_candidates(conn)
+    conn.execute(
+        "UPDATE rollup_state SET last_run_at = ?, last_day = ?, "
+        "rows_rolled_up = rows_rolled_up + ? WHERE id = 1",
+        (now, sorted(totals.keys())[-1], len(ids)),
+    )
+    return {
+        "rolled_up": len(ids),
+        "days": sorted(totals.keys()),
+        "remaining": remaining,
+        "cutoff_id": cutoff,
+    }
+
+
+def get_daily_ledger(conn, day: str) -> dict[str, Any]:
+    """One UTC day, counting rolled-up and not-yet-rolled details exactly once.
+
+    Both sources are read in the same snapshot; the rollup job can never
+    double-count a row because either the detail row or its daily total
+    exists at any point in time, never both.
+    """
+    rollup = conn.execute(
+        "SELECT * FROM migration_daily_rollups WHERE day = ?", (day,)
+    ).fetchone()
+    detail = conn.execute(
+        "SELECT COUNT(*) AS batches, COALESCE(SUM(candidates), 0) AS candidates, "
+        "COALESCE(SUM(migrated), 0) AS migrated, "
+        "COALESCE(SUM(conflicts), 0) AS conflicts "
+        "FROM migration_runs WHERE substr(finished_at, 1, 10) = ?",
+        (day,),
+    ).fetchone()
+
+    batches = (rollup["batches"] if rollup else 0) + detail["batches"]
+    if batches == 0:
+        raise NotFoundError(f"no migration ledger entries for UTC day {day}")
+    return {
+        "day": day,
+        "batches": batches,
+        "candidates": (rollup["candidates"] if rollup else 0) + detail["candidates"],
+        "migrated": (rollup["migrated"] if rollup else 0) + detail["migrated"],
+        "conflicts": (rollup["conflicts"] if rollup else 0) + detail["conflicts"],
+        "rolled_up_batches": rollup["batches"] if rollup else 0,
+        "detail_batches": detail["batches"],
+    }
+
+
+def list_daily_ledger(conn) -> list[dict[str, Any]]:
+    """All UTC days with ledger entries, newest first, each batch counted once."""
+    rows = conn.execute(
+        "SELECT d.day, "
+        "d.batches + COALESCE(r.batches, 0) AS batches, "
+        "d.candidates + COALESCE(r.candidates, 0) AS candidates, "
+        "d.migrated + COALESCE(r.migrated, 0) AS migrated, "
+        "d.conflicts + COALESCE(r.conflicts, 0) AS conflicts, "
+        "d.batches AS rolled_up_batches, "
+        "COALESCE(r.batches, 0) AS detail_batches "
+        "FROM migration_daily_rollups d "
+        "LEFT JOIN ("
+        "SELECT substr(finished_at, 1, 10) AS day, COUNT(*) AS batches, "
+        "SUM(candidates) AS candidates, SUM(migrated) AS migrated, "
+        "SUM(conflicts) AS conflicts "
+        "FROM migration_runs GROUP BY 1"
+        ") r ON r.day = d.day "
+        "UNION ALL "
+        "SELECT r.day, r.batches, r.candidates, r.migrated, r.conflicts, 0, r.batches "
+        "FROM (SELECT substr(finished_at, 1, 10) AS day, COUNT(*) AS batches, "
+        "SUM(candidates) AS candidates, SUM(migrated) AS migrated, "
+        "SUM(conflicts) AS conflicts FROM migration_runs GROUP BY 1) r "
+        "WHERE r.day NOT IN (SELECT day FROM migration_daily_rollups) "
+        "ORDER BY day DESC"
     ).fetchall()
     return [dict(r) for r in rows]
 

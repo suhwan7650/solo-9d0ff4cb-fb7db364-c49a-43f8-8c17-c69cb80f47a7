@@ -10,6 +10,9 @@ services:
       MIGRATION_BATCH_SIZE: "2"
       MIGRATION_INTERVAL: "0.5"
       MIGRATION_AUTOSTART: "1"
+      # 日账归并：每个后台事务最多折叠 100 条旧批次明细，默认启用。
+      ROLLUP_BATCH_SIZE: "100"
+      ROLLUP_AUTOSTART: "1"
     volumes:
       - drain-data:/data
     healthcheck:

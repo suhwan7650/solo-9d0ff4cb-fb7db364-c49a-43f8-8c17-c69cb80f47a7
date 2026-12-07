@@ -80,6 +80,29 @@ CREATE TABLE IF NOT EXISTS migration_runs (
     remaining   INTEGER NOT NULL,
     finished_at TEXT NOT NULL
 );
+
+-- Daily ledger: per-UTC-day totals of the migration-run detail rows that have
+-- already been rolled up.  The most recent DETAIL_RETENTION rows of
+-- migration_runs stay untouched; every older row is folded into its UTC day.
+CREATE TABLE IF NOT EXISTS migration_daily_rollups (
+    day        TEXT PRIMARY KEY,              -- UTC date, YYYY-MM-DD
+    batches    INTEGER NOT NULL,
+    candidates INTEGER NOT NULL,
+    migrated   INTEGER NOT NULL,
+    conflicts  INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+-- Single-row progress table for the rollup job.  Like migration_state, all
+-- durable progress lives here so a restart simply continues where it stopped.
+CREATE TABLE IF NOT EXISTS rollup_state (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    last_run_at    TEXT,
+    last_day       TEXT,
+    rows_rolled_up INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT OR IGNORE INTO rollup_state (id, rows_rolled_up) VALUES (1, 0);
 """
 
 

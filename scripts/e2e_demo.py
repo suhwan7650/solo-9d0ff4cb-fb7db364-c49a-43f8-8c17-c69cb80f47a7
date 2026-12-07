@@ -11,6 +11,10 @@ Scenarios covered (all driven through the public HTTP API, not in-process):
   6. Decommission then succeeds; a late v1 write is rejected (410) while
      v1 reads and v2 writes keep working.
   7. /docs and /openapi.json are served.
+  8. Daily ledger: old migration-run details are folded into per-UTC-day
+     totals (latest 20 details retained), queries count each batch once
+     while rollup is running, and a restart resumes the rollup where it
+     stopped.
 
 Usage: .venv/bin/python scripts/e2e_demo.py
 """
@@ -60,10 +64,13 @@ def wait_healthy(timeout: float = 20.0) -> None:
     raise RuntimeError("server did not become healthy")
 
 
-def start_server(autostart: int) -> subprocess.Popen:
+def start_server(autostart: int, rollup_batch: int = 100,
+                 rollup_autostart: int = 1) -> subprocess.Popen:
     env = dict(os.environ, DRAIN_DB_PATH=str(DB),
                MIGRATION_AUTOSTART=str(autostart),
-               MIGRATION_INTERVAL="0.2", MIGRATION_BATCH_SIZE="2")
+               MIGRATION_INTERVAL="0.2", MIGRATION_BATCH_SIZE="2",
+               ROLLUP_AUTOSTART=str(rollup_autostart),
+               ROLLUP_BATCH_SIZE=str(rollup_batch))
     log = open(f"/tmp/e2e-uvicorn-{autostart}.log", "w")
     proc = subprocess.Popen(
         [VENV_PY, "-m", "uvicorn", "app.main:app",
@@ -294,6 +301,180 @@ def main() -> int:
               {"/api/v1/nodedrainpolicies", "/api/v2/nodedrainpolicies",
                "/admin/migration/batch", "/admin/decommission/legacy"} <= paths,
               f"{len(paths)} paths")
+        check("OpenAPI 包含日账归并路由",
+              {"/admin/migration/ledger/daily",
+               "/admin/migration/rollup",
+               "/admin/migration/rollup/status"} <= paths)
+
+        step("10) 日账：旧明细按 UTC 日归并，保留最近 20 条明细（迁移暂停期同样可归并）")
+        # Deterministic window: restart once with the background rollup
+        # switched off; the policy migration stays paused as well, proving
+        # rollup is driven independently and still works via manual batches.
+        stop_server(proc)
+        proc = start_server(autostart=0, rollup_batch=100,
+                            rollup_autostart=0)
+        httpx.post(f"{BASE}/admin/migration/pause")
+
+        # 3 UTC 天、共 75 条历史批次明细（直插，API 无法补历史时间戳）。
+        for day, count in (("2026-12-03", 25), ("2026-12-04", 25),
+                           ("2026-12-05", 25)):
+            subprocess.run(
+                [VENV_PY, "scripts/seed_ledger_runs.py", str(count),
+                 "--day", day, "--db", str(DB)],
+                cwd=ROOT, check=True, capture_output=True)
+
+        def ledger(day):
+            r = httpx.get(f"{BASE}/admin/migration/ledger/daily",
+                          params={"day": day})
+            assert r.status_code == 200, r.text
+            return r.json()[0]
+
+        before = {d: ledger(d) for d in ("2026-12-03", "2026-12-04", "2026-12-05")}
+        check("归并前日账四指标齐全且全部来自明细",
+              all(e["rolledUpBatches"] == 0 and e["detailBatches"] == e["batches"]
+                  and {"batches", "candidates", "migrated", "conflicts"} <= set(e)
+                  for e in before.values())
+              and sum(e["batches"] for e in before.values()) == 75)
+        check("后台归并关闭时明细不会被自动折叠",
+              httpx.get(f"{BASE}/admin/migration/rollup/status").json()[
+                  "rowsRolledUp"] == 0)
+
+        # Eligible count is dynamic: earlier migration steps also left
+        # migration_runs rows (e.g. today's batches); the window always keeps
+        # exactly the newest 20 details regardless.
+        pending = httpx.get(f"{BASE}/admin/migration/rollup/status").json()[
+            "pendingCandidates"]
+        check("保留窗口之外存在待归并旧明细", pending >= 55, f"pending={pending}")
+        r = httpx.post(f"{BASE}/admin/migration/rollup")  # 默认每事务 100 条
+        body = r.json()
+        check("一次事务清空待归并明细且保留最近 20 条窗口",
+              r.status_code == 200 and body["rolledUp"] == pending
+              and body["remaining"] == 0 and body["rolledUp"] <= 100,
+              json.dumps(body))
+        after = {d: ledger(d) for d in before}
+        check("归并前后每日批次数/候选/迁成/冲突完全一致（不重不漏）",
+              all(after[d]["batches"] == before[d]["batches"]
+                  and after[d]["candidates"] == before[d]["candidates"]
+                  and after[d]["migrated"] == before[d]["migrated"]
+                  and after[d]["conflicts"] == before[d]["conflicts"]
+                  for d in before))
+        # The newest 20 details all belong to the last seeded day (12-05), so
+        # that day keeps 20 live details and only 5 go into its daily total.
+        check("前两天全部归并；最后一天仅窗口外 5 条归并、窗口 20 条留明细",
+              all(after[d]["detailBatches"] == 0 for d in
+                  ("2026-12-03", "2026-12-04"))
+              and after["2026-12-05"]["rolledUpBatches"] == 5
+              and after["2026-12-05"]["detailBatches"] == 20
+              and sum(after[d]["rolledUpBatches"] for d in after) == 55
+              and len(httpx.get(f"{BASE}/admin/migration/status").json()[
+                  "runs"]) == 20)
+        listing = httpx.get(f"{BASE}/admin/migration/ledger/daily").json()
+        listed_days = [e["day"] for e in listing]
+        check("无参数按日期新到旧列出全部日账",
+              listed_days == sorted(listed_days, reverse=True)
+              and {"2026-12-03", "2026-12-04", "2026-12-05"} <= set(listed_days),
+              str(listed_days[:6]))
+        check("无记录日期 404、坏日期 400",
+              httpx.get(f"{BASE}/admin/migration/ledger/daily",
+                        params={"day": "2000-01-01"}).status_code == 404
+              and httpx.get(f"{BASE}/admin/migration/ledger/daily",
+                            params={"day": "not-a-date"}).status_code == 400)
+        check("每事务上限 100：batchSize=101 被 422 拒绝",
+              httpx.post(f"{BASE}/admin/migration/rollup",
+                         params={"batchSize": 101}).status_code == 422)
+        # Migration stays paused; manual migration batches still work.
+        mb = httpx.post(f"{BASE}/admin/migration/batch",
+                        params={"batchSize": 1}).json()
+        check("迁移暂停期间手工迁批照常可用",
+              mb["remainingLegacy"] == 0 and mb["running"] is False)
+
+        step("11) 归并进行中持续查账：任意时刻合计恒定")
+        # 再造 130 条跨天旧明细，分小批归并，期间并发轮询日账。
+        for day, count in (("2026-11-30", 60), ("2026-12-01", 70)):
+            subprocess.run(
+                [VENV_PY, "scripts/seed_ledger_runs.py", str(count),
+                 "--day", day, "--db", str(DB)],
+                cwd=ROOT, check=True, capture_output=True)
+        expected = {d: ledger(d) for d in ("2026-11-30", "2026-12-01")}
+        check("新明细归并前完整可查",
+              expected["2026-11-30"]["batches"] == 60
+              and expected["2026-12-01"]["batches"] == 70)
+        pending_130 = httpx.get(f"{BASE}/admin/migration/rollup/status").json()[
+            "pendingCandidates"]
+        check("130 条新明细推高待归并数", pending_130 >= 110,
+              f"pending={pending_130}")
+        poll_errors: list[str] = []
+        stop_poll = threading.Event()
+
+        def poll_ledger() -> None:
+            while not stop_poll.is_set():
+                for d in expected:
+                    got = ledger(d)
+                    if (got["batches"], got["candidates"], got["migrated"],
+                            got["conflicts"]) != (
+                            expected[d]["batches"], expected[d]["candidates"],
+                            expected[d]["migrated"], expected[d]["conflicts"]):
+                        poll_errors.append(f"{d}: {got}")
+                time.sleep(0.005)
+
+        pt = threading.Thread(target=poll_ledger)
+        pt.start()
+        # Explicit transactions of at most 30 rows each drain every eligible
+        # detail; the retention window keeps the newest 20 as live rows.
+        rolled_total = 0
+        for _ in range(8):
+            rr = httpx.post(f"{BASE}/admin/migration/rollup",
+                            params={"batchSize": 30})
+            assert rr.status_code == 200, rr.text
+            rolled_total += rr.json()["rolledUp"]
+            time.sleep(0.02)
+        stop_poll.set()
+        pt.join(timeout=5)
+        check("归并过程中每日合计始终恒定（无重复计数/无丢失）",
+              poll_errors == [], str(poll_errors[:3]))
+        check("分批归并每事务不超过 30 条且最终清零待归并",
+              rolled_total == pending_130 and rolled_total > 100
+              and httpx.get(f"{BASE}/admin/migration/rollup/status").json()[
+                  "pendingCandidates"] == 0, f"rolled={rolled_total}")
+
+        step("12) 归并中断后重启，新进程接着归并（沿用同一数据卷）")
+        # 灌入足够多的旧明细，在自动归并跑完之前 SIGTERM 杀掉进程。
+        for day in ("2026-11-27", "2026-11-28", "2026-11-29"):
+            subprocess.run(
+                [VENV_PY, "scripts/seed_ledger_runs.py", "40",
+                 "--day", day, "--db", str(DB)],
+                cwd=ROOT, check=True, capture_output=True)
+        pending_before = httpx.get(
+            f"{BASE}/admin/migration/rollup/status").json()["pendingCandidates"]
+        check("重启前确有待归并旧明细", pending_before >= 100,
+              f"pending={pending_before}")
+        stop_server(proc)
+        proc = None
+
+        # 新进程、同一 SQLite 文件；小批量多事务，启动即自动续跑。
+        proc = start_server(autostart=1, rollup_batch=25)
+        deadline = time.time() + 20
+        pending = -1
+        while time.time() < deadline:
+            pending = httpx.get(f"{BASE}/admin/migration/rollup/status"
+                                ).json()["pendingCandidates"]
+            if pending == 0:
+                break
+            time.sleep(0.25)
+        check("重启后自动续跑完所有待归并明细", pending == 0, f"pending={pending}")
+        check("最近20条明细始终保留、更早的全部进日合计",
+              len(httpx.get(f"{BASE}/admin/migration/status").json()["runs"]) == 20)
+        # Newest 20 details are all 11-29 rows; the older two days (and the
+        # other 20 rows of 11-29) are folded into their UTC-day totals.
+        for day in ("2026-11-27", "2026-11-28"):
+            e = ledger(day)
+            check(f"{day} 日账为 40 批且全部已归并",
+                  e["batches"] == 40 and e["rolledUpBatches"] == 40
+                  and e["detailBatches"] == 0, json.dumps(e))
+        last = ledger("2026-11-29")
+        check("2026-11-29 共 40 批：20 条已归并 + 20 条保留为明细，不重不漏",
+              last["batches"] == 40 and last["rolledUpBatches"] == 20
+              and last["detailBatches"] == 20, json.dumps(last))
     finally:
         if proc is not None:
             stop_server(proc)

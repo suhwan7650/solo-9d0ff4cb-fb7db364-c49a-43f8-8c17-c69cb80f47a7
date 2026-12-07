@@ -14,6 +14,9 @@ def tmp_db(monkeypatch):
     path = os.path.join(tmp, "test.db")
     monkeypatch.setenv("DRAIN_DB_PATH", path)
     monkeypatch.setenv("MIGRATION_AUTOSTART", "0")
+    # Keep rollup deterministic: only explicit endpoint/repository calls fold
+    # details away inside these tests (worker-level tests construct their own).
+    monkeypatch.setenv("ROLLUP_AUTOSTART", "0")
     from app import db
     db.init_db(path)
     yield path

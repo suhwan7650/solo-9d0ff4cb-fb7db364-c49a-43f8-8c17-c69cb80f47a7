@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query
@@ -24,10 +25,13 @@ from fastapi.responses import JSONResponse
 from app import db, normalizer, repository, worker
 from app.schemas import (
     BatchResult,
+    DailyLedgerEntry,
     DecommissionStatus,
     PolicyEnvelopeV1,
     PolicyEnvelopeV2,
     PolicyView,
+    RollupResult,
+    RollupState,
 )
 
 worker_handle: Optional["worker.MigrationWorker"] = None
@@ -247,7 +251,71 @@ def admin_status() -> dict[str, Any]:
             "migration_state": repository.get_migration_state(conn),
             "legacy_count": repository.count_legacy(conn),
             "runs": repository.list_runs(conn),
+            "rollup": _rollup_status(conn),
         }
+
+
+def _rollup_status(conn) -> dict[str, Any]:
+    state = repository.get_rollup_state(conn)
+    # Kept snake_case to match the other blocks of /admin/migration/status;
+    # the dedicated /rollup/status endpoint emits the camelCase API shape.
+    return {
+        "last_run_at": state["last_run_at"],
+        "last_day": state["last_day"],
+        "rows_rolled_up": state["rows_rolled_up"],
+        "pending_candidates": repository.count_rollup_candidates(conn),
+    }
+
+
+@app.get("/admin/migration/ledger/daily",
+         response_model=list[DailyLedgerEntry], tags=["admin 日账（节点排空策略迁移）"])
+def daily_ledger(
+    day: Optional[str] = Query(
+        default=None,
+        description="UTC 日期 YYYY-MM-DD；省略则返回全部有账日期（新到旧）",
+    ),
+) -> list[dict[str, Any]]:
+    """日账：按 UTC 日期归并的迁移批次合计。
+
+    已归并明细（migration_daily_rollups）与尚未归并的保留明细
+    （migration_runs，最近 20 条）在同一查询中合并，每条批次只算一次。
+    指定日期当天无任何记录时返回 404。
+    """
+    if day is not None:
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(
+                status_code=400,
+                detail="day 必须是 UTC 日期，格式 YYYY-MM-DD",
+            )
+    with db.read_tx() as conn:
+        if day is None:
+            return repository.list_daily_ledger(conn)
+        return [repository.get_daily_ledger(conn, day)]
+
+
+@app.post("/admin/migration/rollup", response_model=RollupResult,
+          tags=["admin 日账（节点排空策略迁移）"])
+def admin_rollup(
+    batch_size: int = Query(
+        default=100, ge=1, le=100, alias="batchSize",
+        description="本事务最多归并的旧明细条数，上限 100",
+    ),
+) -> dict[str, Any]:
+    """手动执行一次日账归并（后台线程同样会自动分批归并）。"""
+    with db.write_tx() as conn:
+        result = repository.rollup_old_runs(conn, batch_size)
+    if worker_handle:
+        worker_handle.kick()
+    return result
+
+
+@app.get("/admin/migration/rollup/status", response_model=RollupState,
+         tags=["admin 日账（节点排空策略迁移）"])
+def admin_rollup_status() -> dict[str, Any]:
+    with db.read_tx() as conn:
+        return _rollup_status(conn)
 
 
 # --------------------------------------------------------------------------- #
